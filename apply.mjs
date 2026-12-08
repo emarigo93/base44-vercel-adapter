@@ -109,12 +109,45 @@ async function download(url, dest) {
   }
 }
 
+// Algunas apps guardan la carpeta de Base44 en una constante y arman cada imagen después:
+//   const FILES = "https://base44.app/.../public/<app>/";  ...  `${FILES}logo.png`  o  FILES + "logo.png"
+// La URL completa nunca aparece escrita, así que se arma aquí (solo dentro del mismo archivo)
+// para que el paso de descarga la encuentre como cualquier otra.
+const BASE_DECL = /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*(["'`])(https?:\/\/[^"'`\s]+\/)\2/g;
+const escapeRegExp = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+function expandBaseUrls(text, bases) {
+  let out = text;
+  for (const m of text.matchAll(BASE_DECL)) {
+    const [, name, , url] = m;
+    if (!new RegExp(MEDIA_URL.source, "i").test(url)) continue;
+    bases.add(url);
+    // `${FILES}logo.png` → `https://.../logo.png`
+    out = out.split("${" + name + "}").join(url);
+    // FILES + "logo.png" → "https://.../logo.png"
+    out = out.replace(new RegExp(`(?<![\\w$.])${escapeRegExp(name)}\\s*\\+\\s*(["'])([^"'\\n]*)\\1`, "g"), (_, q, rest) => `${q}${url}${rest}${q}`);
+  }
+  return out;
+}
+
 async function localizeMedia() {
   const base = siteUrl();
   const files = [...walk(path.join(ROOT, "src")), ...walk(path.join(ROOT, "base44", "emails")), ...walk(path.join(ROOT, "public"))];
-  const contents = new Map(files.map((f) => [f, readFileSync(f, "utf8")]));
+  const originals = new Map(files.map((f) => [f, readFileSync(f, "utf8")]));
+  const bases = new Set();
+  const contents = new Map([...originals].map(([f, text]) => [f, expandBaseUrls(text, bases)]));
   const urls = new Set();
-  for (const text of contents.values()) for (const m of text.matchAll(MEDIA_URL)) urls.add(m[0]);
+  for (const text of contents.values()) {
+    for (const m of text.matchAll(MEDIA_URL)) {
+      const url = m[0];
+      // Una carpeta (termina en /) o una URL con partes dinámicas (${...}) no es un archivo: no se descarga.
+      if (url.endsWith("/") || url.includes("${")) {
+        if (!bases.has(url)) warn(`se deja sin descargar ${url}: no es la URL de un archivo.`);
+        continue;
+      }
+      urls.add(url);
+    }
+  }
 
   const mediaDir = path.join(ROOT, "public", "media");
   mkdirSync(mediaDir, { recursive: true });
@@ -130,9 +163,10 @@ async function localizeMedia() {
   // Las URLs más largas primero, para no cortar una dentro de otra.
   const ordered = [...replacements.entries()].sort((a, b) => b[0].length - a[0].length);
   let changed = 0;
-  for (const [file, original] of contents) {
+  for (const [file, expanded] of contents) {
+    const original = originals.get(file);
     const inEmail = file.includes(path.join("base44", "emails"));
-    let text = original;
+    let text = expanded;
     // En el sitio, rutas relativas (funcionan en cualquier dominio); en los correos, absolutas.
     for (const [url, local] of ordered) text = text.split(url).join(inEmail ? `${base}${local}` : local);
     if (base) text = text.replace(APP_URL, base);
